@@ -43,5 +43,8 @@ Uncomment the training line at the bottom of `custom_ppo.py` and run:
 ```bash
 python custom_ppo.py
 ```
-
+To see it in mujoco
+```bash
+.venv/bin/mjpython custom_ppo.py --render
+```
 If implemented correctly, you will see the loss values updating, and the agent should learn to solve the environment!
