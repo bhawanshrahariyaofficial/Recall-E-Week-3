@@ -21,7 +21,9 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     2. Use torch.nn.init.constant_ on the layer's biases with the bias_const.
     3. Return the modified layer.
     """
-    raise NotImplementedError
+    torch.nn.init.orthogonal_(layer.weight, std)
+    torch.nn.init.constant_(layer.bias, bias_const)
+    return layer
 
 class ActorCritic(nn.Module):
     """
@@ -55,13 +57,27 @@ class ActorCritic(nn.Module):
         Create a trainable parameter (nn.Parameter) for the independent log standard deviation 
         of the action distribution. Initialize it to zeros, with shape (1, act_dim).
         """
-        pass
+        self.critic = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 1), std=1.0),
+        )
+        self.actor = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, 64)),
+            nn.Tanh(),
+            layer_init(nn.Linear(64, act_dim), std=0.01),
+        )
+        self.actor_logstd = nn.Parameter(torch.zeros(1, act_dim))
 
     def get_value(self, x):
         """
         TODO: Pass the state 'x' through the Critic network and return the estimated value.
         """
-        raise NotImplementedError
+        return self.critic(x)
 
     def get_action_and_value(self, x, action=None):
         """
@@ -77,7 +93,13 @@ class ActorCritic(nn.Module):
            (action, sum of log probabilities of the action, sum of entropy of the distribution, critic value of x)
            *Hint: sum the log probs and entropy along dimension 1 so you get a scalar per environment.*
         """
-        raise NotImplementedError
+        action_mean = self.actor(x)
+        action_logstd = self.actor_logstd.expand_as(action_mean)
+        action_std = torch.exp(action_logstd)
+        probs = Normal(action_mean, action_std)
+        if action is None:
+            action = probs.sample()
+        return action, probs.log_prob(action).sum(1), probs.entropy().sum(1), self.critic(x)
 
 def compute_gae(rewards, values, dones, next_value, next_done, gamma, gae_lambda):
     """
@@ -109,7 +131,21 @@ def compute_gae(rewards, values, dones, next_value, next_done, gamma, gae_lambda
     4. Compute the returns as advantages + values.
     5. Return advantages, returns.
     """
-    raise NotImplementedError
+    num_steps = rewards.shape[0]
+    advantages = torch.zeros_like(rewards)
+    last_gae_lambda = 0.0
+    for t in reversed(range(num_steps)):
+        if t == num_steps - 1:
+            next_non_terminal = 1.0 - next_done
+            next_values = next_value
+        else:
+            next_non_terminal = 1.0 - dones[t + 1]
+            next_values = values[t + 1]
+        
+        delta = rewards[t] + gamma * next_values * next_non_terminal - values[t]
+        advantages[t] = last_gae_lambda = delta + gamma * gae_lambda * next_non_terminal * last_gae_lambda
+    returns = advantages + values
+    return advantages, returns
 
 class PPOAgent:
     def __init__(self, obs_dim, act_dim, lr=3e-4, gamma=0.99, gae_lambda=0.95, 
@@ -120,7 +156,14 @@ class PPOAgent:
         Initialize an Adam optimizer for the network's parameters with the given learning rate and eps=1e-5.
         Store all hyperparameters (gamma, clip_coef, etc.) as class attributes.
         """
-        pass
+        self.network = ActorCritic(obs_dim, act_dim).to(device)
+        self.optimizer = optim.Adam(self.network.parameters(), lr=lr, eps=1e-5)
+        self.gamma = gamma
+        self.gae_lambda = gae_lambda
+        self.clip_coef = clip_coef
+        self.ent_coef = ent_coef
+        self.vf_coef = vf_coef
+        self.max_grad_norm = max_grad_norm
 
     def update(self, b_obs, b_actions, b_logprobs, b_advantages, b_returns, b_values, clip_vloss=True):
         """
@@ -156,7 +199,50 @@ class PPOAgent:
            
         9. Return a dictionary containing the items for pg_loss, v_loss, entropy, and total_loss.
         """
-        raise NotImplementedError
+        _, new_logprobs, entropy, new_values = self.network.get_action_and_value(b_obs, b_actions)
+        ratio = torch.exp(new_logprobs - b_logprobs)
+        
+        # Normalize advantages
+        b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
+        
+        # Policy Loss
+        pg_loss1 = -b_advantages * ratio
+        pg_loss2 = -b_advantages * torch.clamp(ratio, 1.0 - self.clip_coef, 1.0 + self.clip_coef)
+        pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+        
+        # Value Loss
+        new_values = new_values.view(-1)
+        if clip_vloss:
+            v_loss_unclipped = (new_values - b_returns) ** 2
+            v_clipped = b_values + torch.clamp(
+                new_values - b_values,
+                -self.clip_coef,
+                self.clip_coef,
+            )
+            v_loss_clipped = (v_clipped - b_returns) ** 2
+            v_loss_max = torch.max(v_loss_unclipped, v_loss_clipped)
+            v_loss = 0.5 * v_loss_max.mean()
+        else:
+            v_loss = 0.5 * ((new_values - b_returns) ** 2).mean()
+            
+        # Entropy Loss
+        entropy_loss = entropy.mean()
+        
+        # Total Loss
+        total_loss = pg_loss - (self.ent_coef * entropy_loss) + (self.vf_coef * v_loss)
+        
+        # Backpropagation
+        self.optimizer.zero_grad()
+        total_loss.backward()
+        nn.utils.clip_grad_norm_(self.network.parameters(), self.max_grad_norm)
+        self.optimizer.step()
+        
+        return {
+            "pg_loss": pg_loss.item(),
+            "v_loss": v_loss.item(),
+            "entropy": entropy_loss.item(),
+            "total_loss": total_loss.item()
+        }
 
 def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64, n_epochs=10, device="cpu"):
     """
@@ -190,13 +276,93 @@ def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64,
        
     6. Return the trained agent.
     """
-    raise NotImplementedError
+    obs_dim = env.observation_space.shape[0]
+    act_dim = env.action_space.shape[0]
+    agent = PPOAgent(obs_dim, act_dim, device=device)
+    
+    obs = torch.zeros((num_steps, 1, obs_dim)).to(device)
+    actions = torch.zeros((num_steps, 1, act_dim)).to(device)
+    logprobs = torch.zeros((num_steps, 1)).to(device)
+    rewards = torch.zeros((num_steps, 1)).to(device)
+    dones = torch.zeros((num_steps, 1)).to(device)
+    values = torch.zeros((num_steps, 1)).to(device)
+    
+    next_obs_np, _ = env.reset()
+    next_obs = torch.tensor(next_obs_np, dtype=torch.float32).to(device).unsqueeze(0)
+    next_done = torch.zeros(1).to(device)
+    
+    num_updates = total_timesteps // num_steps
+    for update in range(1, num_updates + 1):
+        for step in range(num_steps):
+            obs[step] = next_obs
+            dones[step] = next_done
+            
+            with torch.no_grad():
+                action, logprob, _, value = agent.network.get_action_and_value(next_obs)
+                values[step] = value.flatten()
+            actions[step] = action
+            logprobs[step] = logprob
+            
+            action_np = action.cpu().numpy()[0]
+            next_obs_np, reward, terminated, truncated, info = env.step(action_np)
+            if getattr(env, "render_mode", None) == "human":
+                env.render()
+            rewards[step] = torch.tensor(reward, dtype=torch.float32).to(device)
+            
+            done = terminated or truncated
+            if done:
+                next_obs_np, _ = env.reset()
+            next_obs = torch.tensor(next_obs_np, dtype=torch.float32).to(device).unsqueeze(0)
+            next_done = torch.tensor([float(done)], dtype=torch.float32).to(device)
+            
+        with torch.no_grad():
+            next_value = agent.network.get_value(next_obs).flatten()
+        advantages, returns = compute_gae(rewards, values, dones, next_value, next_done, agent.gamma, agent.gae_lambda)
+        
+        b_obs = obs.reshape(-1, obs_dim)
+        b_actions = actions.reshape(-1, act_dim)
+        b_logprobs = logprobs.reshape(-1)
+        b_advantages = advantages.reshape(-1)
+        b_returns = returns.reshape(-1)
+        b_values = values.reshape(-1)
+        
+        batch_indices = np.arange(num_steps)
+        epoch_losses = []
+        for epoch in range(n_epochs):
+            np.random.shuffle(batch_indices)
+            for start in range(0, num_steps, batch_size):
+                end = start + batch_size
+                m_indices = batch_indices[start:end]
+                
+                mb_obs = b_obs[m_indices]
+                mb_actions = b_actions[m_indices]
+                mb_logprobs = b_logprobs[m_indices]
+                mb_advantages = b_advantages[m_indices]
+                mb_returns = b_returns[m_indices]
+                mb_values = b_values[m_indices]
+                
+                losses = agent.update(mb_obs, mb_actions, mb_logprobs, mb_advantages, mb_returns, mb_values)
+                epoch_losses.append(losses)
+                
+        avg_pg_loss = np.mean([x["pg_loss"] for x in epoch_losses])
+        avg_v_loss = np.mean([x["v_loss"] for x in epoch_losses])
+        avg_entropy = np.mean([x["entropy"] for x in epoch_losses])
+        avg_total_loss = np.mean([x["total_loss"] for x in epoch_losses])
+        print(f"Update {update}/{num_updates} | "
+              f"Mean Reward: {rewards.mean().item():.4f} | "
+              f"PG Loss: {avg_pg_loss:.4f} | "
+              f"V Loss: {avg_v_loss:.4f} | "
+              f"Entropy: {avg_entropy:.4f} | "
+              f"Total Loss: {avg_total_loss:.4f}")
+              
+    return agent
 
 if __name__ == "__main__":
     print("Testing custom PPO on ContinualBench 'faucet' task...")
     
-    # 1. Initialize ContinualBenchEnv with render_mode='rgb_array' and a seed.
-    base_env = ContinualBenchEnv(render_mode="rgb_array", seed=42)
+    # 1. Initialize ContinualBenchEnv with render_mode='rgb_array' (or 'human' to see the 3D scene) and a seed.
+    render_mode = "human" if "--render" in sys.argv or "-r" in sys.argv else "rgb_array"
+    base_env = ContinualBenchEnv(render_mode=render_mode, seed=42)
     
     # 2. Set the task to 'faucet'
     base_env.set_task("faucet")
@@ -206,5 +372,5 @@ if __name__ == "__main__":
     
     print("Starting Training...")
     # UNCOMMENT ONCE IMPLEMENTED:
-    # agent = train_ppo_example(env, total_timesteps=4096, num_steps=2048, batch_size=64, n_epochs=4)
+    agent = train_ppo_example(env, total_timesteps=4096, num_steps=2048, batch_size=64, n_epochs=4)
     print("Test finished successfully (uncomment training call when implemented).")
