@@ -11,6 +11,27 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "Contin
 from continual_bench.envs import ContinualBenchEnv
 from ppo_env_wrapper import ContinualBenchGymnasiumWrapper
 
+class RunningMeanStd:
+    def __init__(self, shape=()):
+        self.mean = np.zeros(shape, dtype=np.float32)
+        self.var = np.ones(shape, dtype=np.float32)
+        self.count = 1e-4
+
+    def update(self, x):
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+
+        self.mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + np.square(delta) * self.count * batch_count / tot_count
+        self.var = M2 / tot_count
+        self.count = tot_count
+
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     """
     TODO: Implement orthogonal initialization for neural network layers.
@@ -58,18 +79,18 @@ class ActorCritic(nn.Module):
         of the action distribution. Initialize it to zeros, with shape (1, act_dim).
         """
         self.critic = nn.Sequential(
-            layer_init(nn.Linear(obs_dim, 64)),
+            layer_init(nn.Linear(obs_dim, 256)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 64)),
+            layer_init(nn.Linear(256, 256)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 1), std=1.0),
+            layer_init(nn.Linear(256, 1), std=1.0),
         )
         self.actor = nn.Sequential(
-            layer_init(nn.Linear(obs_dim, 64)),
+            layer_init(nn.Linear(obs_dim, 256)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, 64)),
+            layer_init(nn.Linear(256, 256)),
             nn.Tanh(),
-            layer_init(nn.Linear(64, act_dim), std=0.01),
+            layer_init(nn.Linear(256, act_dim), std=0.01),
         )
         self.actor_logstd = nn.Parameter(torch.zeros(1, act_dim))
 
@@ -200,10 +221,11 @@ class PPOAgent:
         9. Return a dictionary containing the items for pg_loss, v_loss, entropy, and total_loss.
         """
         _, new_logprobs, entropy, new_values = self.network.get_action_and_value(b_obs, b_actions)
-        ratio = torch.exp(new_logprobs - b_logprobs)
+        logratio = new_logprobs - b_logprobs
+        ratio = torch.exp(logratio)
         
-        # Normalize advantages
-        b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
+        with torch.no_grad():
+            approx_kl = ((ratio - 1) - logratio).mean().item()
         
         # Policy Loss
         pg_loss1 = -b_advantages * ratio
@@ -241,58 +263,113 @@ class PPOAgent:
             "pg_loss": pg_loss.item(),
             "v_loss": v_loss.item(),
             "entropy": entropy_loss.item(),
-            "total_loss": total_loss.item()
+            "total_loss": total_loss.item(),
+            "approx_kl": approx_kl
         }
 
-def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64, n_epochs=10, device="cpu"):
+def record_video_gif(env, agent, rms, filename, num_episodes=1, max_steps=500, device="cpu"):
     """
-    TODO: Implement the PPO training loop.
+    Runs the agent in the environment and saves an animated GIF of the rollout.
+    """
+    from PIL import Image
+    # Temporarily set environment to render to rgb_array
+    original_render_mode = env.render_mode
+    env.render_mode = "rgb_array"
+    if hasattr(env._env, "render_mode"):
+        env._env.render_mode = "rgb_array"
+        
+    frames = []
     
-    Steps:
-    1. Instantiate the PPOAgent.
-    2. Setup tensors to store rollouts: obs, actions, logprobs, rewards, dones, values.
-    3. Reset the environment and get the initial observation.
-    4. Compute num_updates = total_timesteps // num_steps.
-    
-    5. Loop over updates:
-       a. Collect Rollouts (for 'num_steps' steps):
-          - Without gradients, get action, logprob, and value from the agent's network.
-          - Step the environment.
-          - Store everything in your tensors.
-          - If the episode is done, reset the env.
-          
-       b. Compute Advantages & Returns:
-          - Get the value of the next observation.
-          - Call compute_gae to get advantages and returns.
-          
-       c. Optimize Network:
-          - Flatten all batch tensors (e.g. obs shape changes from [num_steps, ...] to [num_steps, ...])
-          - Loop for 'n_epochs' times:
-            * Shuffle the indices.
-            * Loop over mini-batches of size 'batch_size'.
-            * Call agent.update() with the mini-batch data.
+    for episode in range(num_episodes):
+        obs_np, _ = env.reset()
+        done = False
+        step = 0
+        while not done and step < max_steps:
+            # Normalize observation
+            norm_obs_np = np.clip((obs_np - rms.mean) / np.sqrt(rms.var + 1e-8), -10.0, 10.0)
+            obs_tensor = torch.as_tensor(norm_obs_np, dtype=torch.float32, device=device).unsqueeze(0)
             
-       d. (Optional) Print out average loss metrics for debugging.
-       
-    6. Return the trained agent.
+            with torch.no_grad():
+                action, _, _, _ = agent.network.get_action_and_value(obs_tensor)
+            
+            action_np = action.cpu().numpy()[0]
+            obs_np, _, terminated, truncated, info = env.step(action_np)
+            done = terminated or truncated
+            step += 1
+            
+            # Capture frame
+            frame = env.render()
+            if frame is not None:
+                frames.append(Image.fromarray(frame))
+                
+    # Restore original render modes
+    env.render_mode = original_render_mode
+    if hasattr(env._env, "render_mode"):
+        env._env.render_mode = original_render_mode
+        
+    if frames:
+        # Save GIF
+        frames[0].save(filename, save_all=True, append_images=frames[1:], duration=40, loop=0)
+        print(f"Saved simulation recording to {filename}", flush=True)
+    else:
+        print("No frames captured for recording.", flush=True)
+
+def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64, n_epochs=10, device="cpu", render_freq=20, load_path=None):
+    """
+    Implement the PPO training loop.
     """
     obs_dim = env.observation_space.shape[0]
     act_dim = env.action_space.shape[0]
     agent = PPOAgent(obs_dim, act_dim, device=device)
     
-    obs = torch.zeros((num_steps, 1, obs_dim)).to(device)
-    actions = torch.zeros((num_steps, 1, act_dim)).to(device)
-    logprobs = torch.zeros((num_steps, 1)).to(device)
-    rewards = torch.zeros((num_steps, 1)).to(device)
-    dones = torch.zeros((num_steps, 1)).to(device)
-    values = torch.zeros((num_steps, 1)).to(device)
+    rms = RunningMeanStd(shape=(obs_dim,))
+    
+    # Load model checkpoint if it exists
+    if load_path and os.path.exists(load_path):
+        agent.network.load_state_dict(torch.load(load_path, map_location=device))
+        print(f"Loaded model weights from {load_path}", flush=True)
+        rms_path = load_path.replace(".pth", "_rms.npz")
+        if os.path.exists(rms_path):
+            data = np.load(rms_path)
+            rms.mean = data["mean"]
+            rms.var = data["var"]
+            rms.count = data.get("count", 1e-4)
+            print(f"Loaded observation statistics from {rms_path}", flush=True)
+    
+    obs = torch.zeros((num_steps, 1, obs_dim), device=device)
+    actions = torch.zeros((num_steps, 1, act_dim), device=device)
+    logprobs = torch.zeros((num_steps, 1), device=device)
+    rewards = torch.zeros((num_steps, 1), device=device)
+    dones = torch.zeros((num_steps, 1), device=device)
+    values = torch.zeros((num_steps, 1), device=device)
     
     next_obs_np, _ = env.reset()
-    next_obs = torch.tensor(next_obs_np, dtype=torch.float32).to(device).unsqueeze(0)
-    next_done = torch.zeros(1).to(device)
+    rms.update(next_obs_np.reshape(1, -1))
+    norm_obs_np = np.clip((next_obs_np - rms.mean) / np.sqrt(rms.var + 1e-8), -10.0, 10.0)
+    next_obs = torch.as_tensor(norm_obs_np, dtype=torch.float32, device=device).unsqueeze(0)
+    next_done = torch.zeros(1, device=device)
     
+    initial_lr = agent.optimizer.param_groups[0]["lr"]
     num_updates = total_timesteps // num_steps
+    target_kl = 0.015
+    
     for update in range(1, num_updates + 1):
+        # Learning rate annealing
+        frac = 1.0 - (update - 1.0) / num_updates
+        lrnow = frac * initial_lr
+        agent.optimizer.param_groups[0]["lr"] = lrnow
+        
+        # Periodically record simulation video to show the progress
+        if update == 1 or update % 10 == 0 or update == num_updates:
+            gif_filename = f"simulation_update_{update}.gif"
+            print(f"Recording simulation video at update {update}...", flush=True)
+            record_video_gif(env, agent, rms, gif_filename, num_episodes=1, max_steps=500, device=device)
+            # Save checkpoint
+            checkpoint_path = f"ppo_model_checkpoint.pth"
+            torch.save(agent.network.state_dict(), checkpoint_path)
+            np.savez("ppo_model_checkpoint_rms.npz", mean=rms.mean, var=rms.var, count=rms.count)
+            print(f"Checkpoint saved to {checkpoint_path} and ppo_model_checkpoint_rms.npz", flush=True)
+            
         for step in range(num_steps):
             obs[step] = next_obs
             dones[step] = next_done
@@ -305,15 +382,17 @@ def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64,
             
             action_np = action.cpu().numpy()[0]
             next_obs_np, reward, terminated, truncated, info = env.step(action_np)
-            if getattr(env, "render_mode", None) == "human":
+            if getattr(env, "render_mode", None) == "human" and (step % render_freq == 0 or step == num_steps - 1):
                 env.render()
-            rewards[step] = torch.tensor(reward, dtype=torch.float32).to(device)
+            rewards[step] = torch.tensor(reward, dtype=torch.float32, device=device)
             
             done = terminated or truncated
             if done:
                 next_obs_np, _ = env.reset()
-            next_obs = torch.tensor(next_obs_np, dtype=torch.float32).to(device).unsqueeze(0)
-            next_done = torch.tensor([float(done)], dtype=torch.float32).to(device)
+            rms.update(next_obs_np.reshape(1, -1))
+            norm_obs_np = np.clip((next_obs_np - rms.mean) / np.sqrt(rms.var + 1e-8), -10.0, 10.0)
+            next_obs = torch.as_tensor(norm_obs_np, dtype=torch.float32, device=device).unsqueeze(0)
+            next_done = torch.as_tensor([float(done)], dtype=torch.float32, device=device)
             
         with torch.no_grad():
             next_value = agent.network.get_value(next_obs).flatten()
@@ -326,10 +405,15 @@ def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64,
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
         
+        # Batch-level advantage normalization
+        b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
+        
         batch_indices = np.arange(num_steps)
         epoch_losses = []
         for epoch in range(n_epochs):
             np.random.shuffle(batch_indices)
+            epoch_kls = []
+            kl_stopped = False
             for start in range(0, num_steps, batch_size):
                 end = start + batch_size
                 m_indices = batch_indices[start:end]
@@ -343,6 +427,12 @@ def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64,
                 
                 losses = agent.update(mb_obs, mb_actions, mb_logprobs, mb_advantages, mb_returns, mb_values)
                 epoch_losses.append(losses)
+                if "approx_kl" in losses:
+                    epoch_kls.append(losses["approx_kl"])
+            
+            if epoch_kls and np.mean(epoch_kls) > target_kl:
+                kl_stopped = True
+                break
                 
         avg_pg_loss = np.mean([x["pg_loss"] for x in epoch_losses])
         avg_v_loss = np.mean([x["v_loss"] for x in epoch_losses])
@@ -353,12 +443,19 @@ def train_ppo_example(env, total_timesteps=10000, num_steps=2048, batch_size=64,
               f"PG Loss: {avg_pg_loss:.4f} | "
               f"V Loss: {avg_v_loss:.4f} | "
               f"Entropy: {avg_entropy:.4f} | "
-              f"Total Loss: {avg_total_loss:.4f}")
+              f"Total Loss: {avg_total_loss:.4f} | "
+              f"LR: {agent.optimizer.param_groups[0]['lr']:.6f}"
+              + (f" | KL Stopped" if kl_stopped else ""), flush=True)
               
+    # Save final model weights and normalization stats
+    final_path = "ppo_model.pth"
+    torch.save(agent.network.state_dict(), final_path)
+    np.savez("ppo_model_rms.npz", mean=rms.mean, var=rms.var, count=rms.count)
+    print(f"Saved final model to {final_path} and stats to ppo_model_rms.npz", flush=True)
     return agent
 
 if __name__ == "__main__":
-    print("Testing custom PPO on ContinualBench 'faucet' task...")
+    print("Testing custom PPO on ContinualBench 'faucet' task...", flush=True)
     
     # 1. Initialize ContinualBenchEnv with render_mode='rgb_array' (or 'human' to see the 3D scene) and a seed.
     render_mode = "human" if "--render" in sys.argv or "-r" in sys.argv else "rgb_array"
@@ -370,7 +467,19 @@ if __name__ == "__main__":
     # 3. Wrap the env in ContinualBenchGymnasiumWrapper
     env = ContinualBenchGymnasiumWrapper(base_env, "faucet")
     
-    print("Starting Training...")
-    # UNCOMMENT ONCE IMPLEMENTED:
-    agent = train_ppo_example(env, total_timesteps=4096, num_steps=2048, batch_size=64, n_epochs=4)
-    print("Test finished successfully (uncomment training call when implemented).")
+    device = "cpu"
+    print(f"Using device: {device}", flush=True)
+    
+    # Parse load path if resuming
+    load_path = None
+    if "--load" in sys.argv:
+        idx = sys.argv.index("--load")
+        if idx + 1 < len(sys.argv):
+            load_path = sys.argv[idx + 1]
+    elif os.path.exists("ppo_model_checkpoint.pth"):
+        load_path = "ppo_model_checkpoint.pth"
+        print("Found existing checkpoint: ppo_model_checkpoint.pth. Resuming from it.", flush=True)
+        
+    print("Starting Training...", flush=True)
+    agent = train_ppo_example(env, total_timesteps=102400, num_steps=2048, batch_size=64, n_epochs=4, device=device, render_freq=20, load_path=load_path)
+    print("Test finished successfully.", flush=True)
